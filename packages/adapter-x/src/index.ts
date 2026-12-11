@@ -10,6 +10,7 @@ import {
   extractFiles,
   extractPostableAttachments,
   isEncryptedTokenData,
+  MessageStore,
   NetworkError,
   PermissionError,
   ResourceNotFoundError,
@@ -65,6 +66,7 @@ const DEFAULT_API_BASE_URL = "https://api.x.com";
 const SIGNATURE_HEADER = "x-twitter-webhooks-signature";
 const SIGNATURE_PREFIX = "sha256=";
 const SENT_ID_LIMIT = 1000;
+const REPLY_TARGET_LIMIT = 10_000;
 const DM_EVENT_FIELDS = "id,text,sender_id,created_at,dm_conversation_id";
 const LIKE_EMOJI = new Set(["❤️", "♥️", "❤"]);
 const LIKE_NAMES = new Set(["heart", "like", "red_heart"]);
@@ -106,9 +108,19 @@ export class XAdapter implements Adapter<XThreadId, XRawMessage> {
 
   /** IDs of posts and DM events created by this adapter, for isMe echo detection. */
   private readonly sentIds = new Set<string>();
-  /** Latest inbound post ID per conversation, used as the reply target. */
+  /**
+   * Latest post ID per conversation, used as the reply target. Keeps the
+   * REPLY_TARGET_LIMIT most recently used conversations; a conversation
+   * without an entry replies to its root post.
+   */
   private readonly replyTargets = new Map<string, string>();
-  private readonly messageCache = new Map<string, Message<XRawMessage>[]>();
+  /**
+   * Post threads have no history API on X, so fetchMessages serves them from
+   * this cache: the newest 100 messages per thread within about 64 MB.
+   */
+  private readonly messageCache = new MessageStore<XRawMessage>({
+    compare: compareByDate,
+  });
 
   private managedToken: ManagedToken | null = null;
   private refreshPromise: Promise<string> | null = null;
@@ -319,7 +331,7 @@ export class XAdapter implements Adapter<XThreadId, XRawMessage> {
       conversationId: post.conversation_id ?? post.id,
       kind: "post",
     });
-    this.replyTargets.set(threadId, post.id);
+    this.setReplyTarget(threadId, post.id);
 
     const message = this.buildPostMessage(
       { author, kind: "post", post },
@@ -445,7 +457,7 @@ export class XAdapter implements Adapter<XThreadId, XRawMessage> {
     const post = this.requireData(result, "create reply");
     this.trackSentId(post.id);
     // Keep threading under our own reply so consecutive posts chain naturally.
-    this.replyTargets.set(threadId, post.id);
+    this.setReplyTarget(threadId, post.id);
     return this.finishSentPost(threadId, post.id, text);
   }
 
@@ -691,6 +703,7 @@ export class XAdapter implements Adapter<XThreadId, XRawMessage> {
       `/2/tweets/${encodeURIComponent(messageId)}`,
       "DELETE"
     );
+    this.messageCache.delete(messageId);
   }
 
   /**
@@ -782,10 +795,7 @@ export class XAdapter implements Adapter<XThreadId, XRawMessage> {
     const decoded = this.decodeThreadId(threadId);
 
     if (decoded.kind === "post") {
-      const messages = [...(this.messageCache.get(threadId) ?? [])].sort(
-        compareByDate
-      );
-      return paginateMessages(messages, options);
+      return paginateMessages(this.messageCache.messages(threadId), options);
     }
 
     return this.fetchDmMessages(threadId, decoded, options);
@@ -1089,28 +1099,26 @@ export class XAdapter implements Adapter<XThreadId, XRawMessage> {
     }
   }
 
-  protected cacheMessage(message: Message<XRawMessage>): void {
-    const existing = this.messageCache.get(message.threadId) ?? [];
-    const index = existing.findIndex((item) => item.id === message.id);
-    if (index >= 0) {
-      existing[index] = message;
-    } else {
-      existing.push(message);
+  protected setReplyTarget(threadId: string, postId: string): void {
+    // Re-insert so the Map's insertion order tracks the most recent use.
+    this.replyTargets.delete(threadId);
+    this.replyTargets.set(threadId, postId);
+    if (this.replyTargets.size > REPLY_TARGET_LIMIT) {
+      const oldest = this.replyTargets.keys().next().value;
+      if (oldest !== undefined) {
+        this.replyTargets.delete(oldest);
+      }
     }
-    existing.sort(compareByDate);
-    this.messageCache.set(message.threadId, existing);
+  }
+
+  protected cacheMessage(message: Message<XRawMessage>): void {
+    this.messageCache.upsert(message);
   }
 
   protected findCachedMessage(
     messageId: string
   ): Message<XRawMessage> | undefined {
-    for (const messages of this.messageCache.values()) {
-      const found = messages.find((message) => message.id === messageId);
-      if (found) {
-        return found;
-      }
-    }
-    return undefined;
+    return this.messageCache.find(messageId);
   }
 
   protected async resolveAccessToken(): Promise<string> {

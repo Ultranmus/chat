@@ -625,6 +625,35 @@ describe("XAdapter", () => {
       expect(secondBody.reply.in_reply_to_tweet_id).toBe("600");
     });
 
+    it("keeps reply targets for the 10,000 most recently used threads", async () => {
+      const { adapter } = await createInitializedAdapter();
+      const setReplyTarget = (threadId: string, postId: string) =>
+        (
+          adapter as unknown as {
+            setReplyTarget(threadId: string, postId: string): void;
+          }
+        ).setReplyTarget(threadId, postId);
+
+      setReplyTarget("x:post:500", "501");
+      setReplyTarget("x:post:700", "701");
+      for (let i = 0; i < 9998; i++) {
+        setReplyTarget(`x:post:${1000 + i}`, `${100_000 + i}`);
+      }
+      // Using 700 again makes 500 the least recently used thread.
+      setReplyTarget("x:post:700", "702");
+      setReplyTarget("x:post:20000", "20001");
+
+      mockFetch.mockResolvedValueOnce(apiOk({ data: { id: "600" } }));
+      mockFetch.mockResolvedValueOnce(apiOk({ data: { id: "800" } }));
+      await adapter.postMessage("x:post:500", "evicted");
+      await adapter.postMessage("x:post:700", "kept");
+
+      const evictedBody = JSON.parse(String(mockFetch.mock.calls[0][1]?.body));
+      expect(evictedBody.reply.in_reply_to_tweet_id).toBe("500");
+      const keptBody = JSON.parse(String(mockFetch.mock.calls[1][1]?.body));
+      expect(keptBody.reply.in_reply_to_tweet_id).toBe("702");
+    });
+
     it("sends DMs through the by-participant endpoint", async () => {
       const { adapter } = await createInitializedAdapter();
       mockFetch.mockResolvedValueOnce(
@@ -904,6 +933,17 @@ describe("XAdapter", () => {
       expect(init?.method).toBe("DELETE");
     });
 
+    it("removes a deleted post from the thread cache", async () => {
+      const { adapter } = await createInitializedAdapter();
+      await adapter.handleWebhook(webhookRequest(mentionEnvelope()));
+      mockFetch.mockResolvedValueOnce(apiOk({ data: { deleted: true } }));
+
+      await adapter.deleteMessage("x:post:500", "501");
+
+      const result = await adapter.fetchMessages("x:post:500");
+      expect(result.messages).toEqual([]);
+    });
+
     it("deletes DM events", async () => {
       const { adapter } = await createInitializedAdapter();
       mockFetch.mockResolvedValueOnce(apiOk({ data: { deleted: true } }));
@@ -1108,6 +1148,29 @@ describe("XAdapter", () => {
       expect(result.messages).toHaveLength(1);
       expect(result.messages[0].id).toBe("501");
       expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it("keeps the newest 100 messages of a post thread", async () => {
+      const adapter = createAdapter();
+      for (let i = 0; i < 105; i++) {
+        adapter.parseMessage({
+          kind: "post",
+          post: {
+            author_id: "111",
+            conversation_id: "500",
+            created_at: new Date(Date.UTC(2026, 6, 1, 12, 0, i)).toISOString(),
+            id: String(1000 + i),
+            text: `post ${i}`,
+          },
+        });
+      }
+
+      const result = await adapter.fetchMessages("x:post:500", { limit: 100 });
+
+      expect(result.messages).toHaveLength(100);
+      expect(result.messages[0].id).toBe("1005");
+      expect(result.messages.at(-1)?.id).toBe("1104");
+      expect(result.nextCursor).toBeUndefined();
     });
   });
 
